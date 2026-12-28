@@ -6,12 +6,17 @@ services:
     image: ghcr.io/dispatcharr/dispatcharr:latest
     restart: unless-stopped
     container_name: dispatcharr
+    # PostgreSQL parallel queries use POSIX shared memory in /dev/shm.
+    # Docker's default is 64MB, which can fail with "No space left on device".
+    shm_size: 256mb
     ports:
       - 9191:9191
     volumes:
       - dispatcharr_data:/data
     environment:
       - DISPATCHARR_ENV=aio
+      # Recovery mode: skip plugins and automatic M3U/EPG refreshes.
+      #- DISPATCHARR_SAFE_MODE=true
       - REDIS_HOST=localhost
       - CELERY_BROKER_URL=redis://localhost:6379/0
       - DISPATCHARR_LOG_LEVEL=info

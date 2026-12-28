@@ -9,12 +9,12 @@ import json
 import gevent
 from django.db import close_old_connections
 from apps.channels.models import Channel, Stream
+from core.utils import is_uuid
 from ..server import ProxyServer
 from ..redis_keys import RedisKeys
 from ..constants import EventType, ChannelState, ChannelMetadataField, REDIS_TTL_MEDIUM
 from ..config_helper import ConfigHelper
 from ..url_utils import get_stream_info_for_switch
-from core.utils import log_system_event
 from .log_parsers import (
     LogParserFactory,
     decode_audio_streams,
@@ -152,7 +152,8 @@ class ChannelService:
             if proxy_server.redis_client.exists(stop_key):
                 proxy_server.redis_client.delete(stop_key)
 
-            if ChannelService._channel_proxy_is_active(
+            # Slot recovery needs a Channel row; a stream preview has none.
+            if is_uuid(channel_id) and ChannelService._channel_proxy_is_active(
                 proxy_server.redis_client, channel_id
             ):
                 from apps.channels.models import Channel
@@ -201,13 +202,16 @@ class ChannelService:
         )
 
     @staticmethod
-    def promote_channel_when_buffer_ready(channel_id):
+    def promote_channel_when_buffer_ready(channel_id, init_status=None):
         """
         Promote channel state once the initial buffer threshold is met.
 
         - connecting/initializing + buffer ready + clients -> active
         - connecting/initializing + buffer ready + no clients -> waiting_for_clients
         - waiting_for_clients + clients -> active
+
+        ``init_status`` is an optional ``InitBufferStatus`` from a readiness
+        check the caller already ran, so promote can skip a second Redis pass.
 
         Returns the resulting state, or None when no promotion applies.
         """
@@ -244,15 +248,22 @@ class ChannelService:
         if state not in (ChannelState.INITIALIZING, ChannelState.CONNECTING):
             return None
 
-        try:
-            buffer_index = int(redis_client.get(RedisKeys.buffer_index(channel_id)) or 0)
-        except (TypeError, ValueError):
-            buffer_index = 0
+        status = init_status
+        if status is None or not status.ready:
+            stream_manager = None
+            managers = getattr(proxy_server, "stream_managers", None)
+            if isinstance(managers, dict):
+                stream_manager = managers.get(channel_id)
 
-        chunks_needed = ConfigHelper.initial_behind_chunks()
-        if buffer_index < chunks_needed:
-            return None
+            from ..init_buffer import channel_init_buffer_ready
 
+            ready, status = channel_init_buffer_ready(
+                channel_id, redis_client, stream_manager=stream_manager
+            )
+            if not ready:
+                return None
+
+        buffer_index = status.buffer_index
         client_count = redis_client.scard(RedisKeys.clients(channel_id)) or 0
         new_state = (
             ChannelState.ACTIVE if client_count > 0 else ChannelState.WAITING_FOR_CLIENTS
@@ -267,8 +278,8 @@ class ChannelService:
 
         proxy_server.update_channel_state(channel_id, new_state, extra)
         logger.info(
-            f"Channel {channel_id} buffer ready ({buffer_index}/{chunks_needed} chunks) "
-            f"-> {new_state} (clients={client_count})"
+            f"Channel {channel_id} init buffer ready "
+            f"({status.progress_label()}) -> {new_state} (clients={client_count})"
         )
         return new_state
 
@@ -594,12 +605,32 @@ class ChannelService:
             except Exception as e:
                 logger.error(f"Error fetching channel state: {e}")
 
+        # Claim the stop before writing the stopping marker. A duplicate that
+        # re-marked could recreate the stopping key after the running stop has
+        # cleaned Redis, blocking new clients until the key's TTL expires.
+        claim = proxy_server.claim_channel_stop(channel_id)
+        if claim is None:
+            logger.debug(f"Stop already in progress for channel {channel_id}, ignoring duplicate request")
+            return {
+                'status': 'success',
+                'message': 'Channel stop already in progress',
+                'channel_id': channel_id,
+                'previous_state': channel_info,
+                'model_released': False,
+                'local_stop_result': None
+            }
+
         # Mark stopping in Redis and notify all workers before local teardown.
         # stop_channel() releases profile slots via _clean_redis_keys() before Redis deletion.
-        if proxy_server.redis_client:
-            ChannelService.mark_channel_stopping(channel_id, broadcast=True)
-            logger.info(f"Marked channel {channel_id} stopping and broadcast stop to all workers")
-        local_result = proxy_server.stop_channel(channel_id)
+        try:
+            if proxy_server.redis_client:
+                ChannelService.mark_channel_stopping(channel_id, broadcast=True)
+                logger.info(f"Marked channel {channel_id} stopping and broadcast stop to all workers")
+        except BaseException:
+            proxy_server.release_channel_stop_claim(channel_id, claim)
+            raise
+        # stop_channel() releases the claim in its finally block.
+        local_result = proxy_server.stop_channel(channel_id, claim=claim)
 
         return {
             'status': 'success',
